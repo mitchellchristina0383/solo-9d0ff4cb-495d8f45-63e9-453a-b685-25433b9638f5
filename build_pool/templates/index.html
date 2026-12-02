@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>构建池演练 · 执行槽与仿真许可证</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>构建池演练</h1>
+      <p class="sub">执行槽 + 仿真许可证 · 启动 / 分次领用 / 缩容 · 仅当所有构建都能依次领足峰值、完工并归还时才放行</p>
+    </div>
+    <div class="top-actions">
+      <button id="refresh-btn" class="ghost" type="button">刷新状态</button>
+      <button id="reset-btn" class="ghost danger" type="button">重载样例</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="gauges" aria-label="容量">
+      <div class="gauge" id="gauge-slots">
+        <div class="gauge-head"><span>执行槽</span><span class="num"><b id="used-slots">–</b> / <span id="cap-slots">–</span></span></div>
+        <div class="bar"><div class="fill" id="fill-slots"></div></div>
+        <div class="gauge-foot">空闲 <b id="free-slots">–</b></div>
+      </div>
+      <div class="gauge" id="gauge-licenses">
+        <div class="gauge-head"><span>仿真许可证</span><span class="num"><b id="used-licenses">–</b> / <span id="cap-licenses">–</span></span></div>
+        <div class="bar"><div class="fill" id="fill-licenses"></div></div>
+        <div class="gauge-foot">空闲 <b id="free-licenses">–</b></div>
+      </div>
+      <div class="safe-badge" id="safe-badge">检查中…</div>
+    </section>
+
+    <section class="panel">
+      <div class="tabs" role="tablist">
+        <button class="tab active" role="tab" data-tab="start" aria-selected="true">① 启动构建 &amp; 缩容</button>
+        <button class="tab" role="tab" data-tab="acquire" aria-selected="false">② 分次领用 &amp; 完工</button>
+      </div>
+
+      <div class="tabpane active" id="pane-start" role="tabpanel">
+        <div class="two-col">
+          <form id="start-form" class="card">
+            <h2>启动构建</h2>
+            <p class="hint">填写两类资源的<b>峰值</b>。构建以 0 占用启动，随后可在“分次领用”页逐步领到峰值。</p>
+            <label>名称 <input name="name" required maxlength="80" placeholder="fpga-new-build" /></label>
+            <div class="row">
+              <label>峰值执行槽 <input name="peak_slots" type="number" min="0" step="1" value="3" required /></label>
+              <label>峰值许可证 <input name="peak_licenses" type="number" min="0" step="1" value="2" required /></label>
+            </div>
+            <button type="submit" class="primary">启动构建</button>
+          </form>
+
+          <form id="shrink-form" class="card">
+            <h2>缩容</h2>
+            <p class="hint">缩到新的总容量。只有缩容后所有在跑构建仍存在可行完成顺序时才会生效。</p>
+            <div class="row">
+              <label>目标执行槽 <input name="slots" type="number" min="0" step="1" required /></label>
+              <label>目标许可证 <input name="licenses" type="number" min="0" step="1" required /></label>
+            </div>
+            <button type="submit" class="primary">提交缩容</button>
+            <p class="hint">提示：可先点“刷新状态”把当前容量填入。</p>
+          </form>
+        </div>
+      </div>
+
+      <div class="tabpane" id="pane-acquire" role="tabpanel">
+        <div class="two-col">
+          <form id="acquire-form" class="card">
+            <h2>分次领用</h2>
+            <p class="hint">为本轮选中的构建领取一部分资源，累计不得超过其峰值。</p>
+            <label>构建
+              <select name="build_id" id="acquire-build" required></select>
+            </label>
+            <div class="row">
+              <label>领取执行槽 <input name="slots" type="number" min="0" step="1" value="1" required /></label>
+              <label>领取许可证 <input name="licenses" type="number" min="0" step="1" value="1" required /></label>
+            </div>
+            <p class="hint" id="acquire-note"></p>
+            <button type="submit" class="primary">领取</button>
+          </form>
+
+          <form id="finish-form" class="card">
+            <h2>完工并全数归还</h2>
+            <p class="hint">完工的构建归还它持有的全部执行槽和许可证。</p>
+            <label>构建
+              <select name="build_id" id="finish-build" required></select>
+            </label>
+            <button type="submit" class="primary">完工并归还</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">在跑构建</h2>
+      <div class="table-wrap">
+        <table id="builds-table">
+          <thead>
+            <tr>
+              <th>#</th><th>名称</th>
+              <th>峰值 槽/许可</th><th>已占 槽/许可</th><th>尚需 槽/许可</th><th>状态</th><th></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="table-actions">
+        <button id="walk-order-btn" class="primary small" type="button">按顺序一键走完</button>
+        <span class="hint inline">对当前顺序的每个构建：领足余量 → 完工 → 归还。演示“已开工构建跑完、资源全数归还”。</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">当前可行完成顺序</h2>
+      <p class="hint" id="order-intro">每个构建依次领足剩余峰值 → 完工 → 归还资源。</p>
+      <ol class="order" id="order-list"></ol>
+      <div class="verdict" id="verdict"></div>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">操作记录</h2>
+      <ul class="history" id="history-list"></ul>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
