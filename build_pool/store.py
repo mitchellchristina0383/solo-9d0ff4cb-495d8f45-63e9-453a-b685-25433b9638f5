@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from dataclasses import replace
@@ -74,6 +76,27 @@ class Store:
                     message TEXT NOT NULL,
                     accepted INTEGER NOT NULL,
                     order_json TEXT
+                );
+                CREATE TABLE IF NOT EXISTS finish_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    build_id INTEGER NOT NULL,
+                    build_name TEXT NOT NULL,
+                    peak_slots INTEGER NOT NULL CHECK (peak_slots >= 0),
+                    peak_licenses INTEGER NOT NULL CHECK (peak_licenses >= 0),
+                    returned_slots INTEGER NOT NULL CHECK (returned_slots >= 0),
+                    returned_licenses INTEGER NOT NULL CHECK (returned_licenses >= 0),
+                    status TEXT NOT NULL DEFAULT 'open',
+                    finished_at TEXT NOT NULL,
+                    restored_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS withdraw_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    record_id INTEGER NOT NULL UNIQUE,
+                    status TEXT NOT NULL CHECK (status IN ('waiting', 'restored')),
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    restored_at TEXT
                 );
                 """
             )
@@ -180,6 +203,8 @@ class Store:
             order = find_completion_order(capacity, active)
             used_slots, used_licenses = self._used(conn)
             history = self._history(conn)
+            records = self._finish_records(conn)
+            waiting = self._waiting_request(conn)
         return {
             "capacity": {"slots": capacity.slots, "licenses": capacity.licenses},
             "used": {"slots": used_slots, "licenses": used_licenses},
@@ -204,6 +229,66 @@ class Store:
             "order": order,
             "safe": order is not None,
             "history": history,
+            "finish_records": records,
+            "waiting": waiting,
+        }
+
+    @staticmethod
+    def _finish_records(conn: sqlite3.Connection) -> list[dict]:
+        """Withdrawable finish records for the current pool generation.
+
+        Only records created since the last sample reload are visible: the
+        reload deletes every row, so an old record id can never be reused
+        against a same-numbered new build.
+        """
+        rows = conn.execute(
+            "SELECT r.id, r.build_id, r.build_name, r.peak_slots, "
+            "r.peak_licenses, r.returned_slots, r.returned_licenses, "
+            "r.status, r.finished_at, r.restored_at, w.id AS request_id, "
+            "w.status AS request_status, w.reason AS waiting_reason "
+            "FROM finish_records r LEFT JOIN withdraw_requests w "
+            "ON w.record_id = r.id ORDER BY r.id"
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "build_id": r["build_id"],
+                "build_name": r["build_name"],
+                "peak_slots": r["peak_slots"],
+                "peak_licenses": r["peak_licenses"],
+                "returned_slots": r["returned_slots"],
+                "returned_licenses": r["returned_licenses"],
+                "status": r["status"],
+                "finished_at": r["finished_at"],
+                "restored_at": r["restored_at"],
+                "request_id": r["request_id"],
+                "request_status": r["request_status"],
+                "waiting_reason": r["waiting_reason"],
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _waiting_request(conn: sqlite3.Connection) -> Optional[dict]:
+        row = conn.execute(
+            "SELECT w.id, w.record_id, w.reason, w.created_at, w.updated_at, "
+            "r.build_id, r.build_name, r.returned_slots, r.returned_licenses "
+            "FROM withdraw_requests w JOIN finish_records r "
+            "ON r.id = w.record_id WHERE w.status = 'waiting' "
+            "ORDER BY w.id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "request_id": row["id"],
+            "record_id": row["record_id"],
+            "build_id": row["build_id"],
+            "build_name": row["build_name"],
+            "returned_slots": row["returned_slots"],
+            "returned_licenses": row["returned_licenses"],
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }
 
     # ------------------------------------------------------------ helpers
@@ -331,6 +416,7 @@ class Store:
                 )
         except PoolError as exc:
             raise self._prefixed(label, exc) from exc
+        self.pump_restores()
         return self.snapshot()
 
     def acquire(self, build_id: int, slots: int, licenses: int) -> dict:
@@ -395,6 +481,7 @@ class Store:
                 )
         except PoolError as exc:
             raise self._prefixed(self._label(state["label"]), exc) from exc
+        self.pump_restores()
         return self.snapshot()
 
     def shrink(self, slots: int, licenses: int) -> dict:
@@ -432,6 +519,7 @@ class Store:
                 )
         except PoolError as exc:
             raise self._prefixed(label, exc) from exc
+        self.pump_restores()
         return self.snapshot()
 
     def finish(self, build_id: int) -> dict:
@@ -445,16 +533,35 @@ class Store:
                     raise PoolError("构建不存在")
                 if row["status"] != "running":
                     raise PoolError("构建已经完工")
+                now = _now()
                 conn.execute(
                     "UPDATE builds SET alloc_slots = 0, alloc_licenses = 0, "
                     "status = 'finished', finished_at = ? WHERE id = ?",
-                    (_now(), build_id),
+                    (now, build_id),
                 )
+                # Structured record of what this completion returned, so a
+                # later withdraw can restore exactly these two amounts.
+                cur = conn.execute(
+                    "INSERT INTO finish_records (build_id, build_name, "
+                    "peak_slots, peak_licenses, returned_slots, "
+                    "returned_licenses, status, finished_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'open', ?)",
+                    (
+                        row["id"],
+                        row["name"],
+                        row["peak_slots"],
+                        row["peak_licenses"],
+                        row["alloc_slots"],
+                        row["alloc_licenses"],
+                        now,
+                    ),
+                )
+                record_id = cur.lastrowid
                 self._record(
                     conn,
                     "finish",
-                    f"{row['name']} 完工，归还 {row['alloc_slots']} 槽 / "
-                    f"{row['alloc_licenses']} 许可证",
+                    f"{row['name']} 完工（记录 #{record_id}），归还 "
+                    f"{row['alloc_slots']} 槽 / {row['alloc_licenses']} 许可证",
                     True,
                     find_completion_order(
                         self._capacity(conn), self._builds(conn)
@@ -462,8 +569,305 @@ class Store:
                 )
         except PoolError as exc:
             raise self._prefixed(label, exc) from exc
+        self.pump_restores()
         return self.snapshot()
 
+    # ------------------------------------------------------------- withdraw
+
+    @staticmethod
+    def _record_row(conn: sqlite3.Connection, record_id: int):
+        return conn.execute(
+            "SELECT * FROM finish_records WHERE id = ?", (record_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _waiting_row(conn: sqlite3.Connection):
+        return conn.execute(
+            "SELECT * FROM withdraw_requests WHERE status = 'waiting' "
+            "ORDER BY id LIMIT 1"
+        ).fetchone()
+
+    @staticmethod
+    def _restore_feasibility(
+        conn: sqlite3.Connection, record: sqlite3.Row
+    ) -> Optional[str]:
+        """Return ``None`` when the record can be restored now, else a reason.
+
+        Restoring puts the original two amounts back on the original build
+        while every other build keeps its holdings.  The result must satisfy
+        the same safety rule as any other mutation: a completion order must
+        still exist for all running builds.
+        """
+        build = conn.execute(
+            "SELECT * FROM builds WHERE id = ?", (record["build_id"],)
+        ).fetchone()
+        if build is None:
+            return (
+                f"原构建 #{record['build_id']}（{record['build_name']}）"
+                f"已不存在，无法恢复"
+            )
+        capacity = Store._capacity(conn)
+        used_slots, used_licenses = Store._used(conn)
+        need_s = record["returned_slots"]
+        need_l = record["returned_licenses"]
+        if used_slots + need_s > capacity.slots:
+            return (
+                f"空闲执行槽不足：恢复需要 {need_s}，当前空闲 "
+                f"{capacity.slots - used_slots}（容量 {capacity.slots}）"
+            )
+        if used_licenses + need_l > capacity.licenses:
+            return (
+                f"空闲仿真许可证不足：恢复需要 {need_l}，当前空闲 "
+                f"{capacity.licenses - used_licenses}（容量 {capacity.licenses}）"
+            )
+        # The restored build is finished right now, so it is absent from the
+        # running list; add it back with the original holdings and verify the
+        # whole pool still admits a completion order.
+        active = Store._builds(conn)
+        prospective = [
+            Build(
+                id=build["id"],
+                name=build["name"],
+                max_slots=build["peak_slots"],
+                max_licenses=build["peak_licenses"],
+                alloc_slots=need_s,
+                alloc_licenses=need_l,
+            )
+        ] + [b for b in active if b.id != record["build_id"]]
+        if find_completion_order(capacity, prospective) is None:
+            info = diagnose_unsafe(capacity, prospective)
+            stuck = "、".join(x["name"] for x in info["blocked"]) or "现有构建"
+            return (
+                f"恢复后不存在可行完成顺序（卡住：{stuck}；恢复后空闲 "
+                f"{info['free_slots']} 槽 / {info['free_licenses']} 许可证）"
+            )
+        return None
+
+    def _attempt_restore(self, conn: sqlite3.Connection, record_id: int) -> bool:
+        """Try to apply one pending restore inside the open transaction.
+
+        Returns ``True`` when the build was brought back to running with its
+        original holdings; ``False`` when the condition is not met yet.
+        """
+        record = self._record_row(conn, record_id)
+        if record is None or record["status"] != "open":
+            # Stale request (e.g. reset removed the record): drop it.
+            conn.execute(
+                "DELETE FROM withdraw_requests WHERE record_id = ?",
+                (record_id,),
+            )
+            return False
+        request = conn.execute(
+            "SELECT * FROM withdraw_requests WHERE record_id = ?",
+            (record_id,),
+        ).fetchone()
+        if request is None or request["status"] != "waiting":
+            return False
+        reason = self._restore_feasibility(conn, record)
+        if reason is not None:
+            conn.execute(
+                "UPDATE withdraw_requests SET reason = ?, updated_at = ? "
+                "WHERE id = ?",
+                (reason, _now(), request["id"]),
+            )
+            return False
+        build = conn.execute(
+            "SELECT * FROM builds WHERE id = ?", (record["build_id"],)
+        ).fetchone()
+        now = _now()
+        conn.execute(
+            "UPDATE builds SET alloc_slots = ?, alloc_licenses = ?, "
+            "status = 'running', finished_at = NULL WHERE id = ?",
+            (
+                record["returned_slots"],
+                record["returned_licenses"],
+                record["build_id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE finish_records SET status = 'restored', restored_at = ? "
+            "WHERE id = ?",
+            (now, record_id),
+        )
+        conn.execute(
+            "UPDATE withdraw_requests SET status = 'restored', reason = '', "
+            "updated_at = ?, restored_at = ? WHERE id = ?",
+            (now, now, request["id"]),
+        )
+        order = find_completion_order(self._capacity(conn), self._builds(conn))
+        self._record(
+            conn,
+            "restore",
+            f"{build['name']} 的完工撤回已自动恢复：重新占用 "
+            f"{record['returned_slots']} 槽 / {record['returned_licenses']} "
+            f"许可证（完工记录 #{record_id}），其他构建占用不变",
+            True,
+            order,
+        )
+        return True
+
+    def withdraw_finish(self, record_id: int) -> tuple[dict, dict]:
+        """Withdraw one recorded completion.
+
+        Returns ``(snapshot, result)`` where ``result`` describes what
+        happened: an immediate restore, a registered one-deep wait, or the
+        already-known state of a repeat submission (idempotent).
+        """
+        label = f"撤回完工记录 #{record_id}"
+        result: dict = {"record_id": record_id}
+        try:
+            with self._guard(kind="withdraw", action=label) as conn:
+                record = self._record_row(conn, record_id)
+                if record is None:
+                    raise PoolError(
+                        "完工记录不存在（重载样例后旧记录已失效，不能用于"
+                        "恢复同号的新构建）"
+                    )
+                existing = conn.execute(
+                    "SELECT * FROM withdraw_requests WHERE record_id = ?",
+                    (record_id,),
+                ).fetchone()
+                if existing is not None:
+                    # Same completion submitted again: return its known state,
+                    # never create a second request.
+                    result["outcome"] = existing["status"]
+                    result["duplicate"] = True
+                    result["message"] = (
+                        f"完工记录 #{record_id} 的撤回此前已恢复，"
+                        f"重复提交只返回已有状态"
+                        if existing["status"] == "restored"
+                        else f"完工记录 #{record_id} 已在等待队列，"
+                        f"重复提交只返回已有状态"
+                    )
+                    result["reason"] = existing["reason"]
+                else:
+                    if record["status"] == "restored":
+                        raise PoolError(
+                            f"完工记录 #{record_id} 已恢复，不能再次撤回"
+                        )
+                    build = conn.execute(
+                        "SELECT * FROM builds WHERE id = ?",
+                        (record["build_id"],),
+                    ).fetchone()
+                    if build is None or build["status"] != "finished":
+                        raise PoolError(
+                            f"原构建 {record['build_name']} 当前不是完工状态，"
+                            f"不能按该记录恢复"
+                        )
+                    # The wait queue is one deep: a second blocked withdraw is
+                    # refused even when its own restore would also be infeasible.
+                    other = self._waiting_row(conn)
+                    if other is not None:
+                        raise PoolError(
+                            f"等待队列最多容纳一笔，已有完工记录 #"
+                            f"{other['record_id']} 在等待恢复"
+                        )
+                    reason = self._restore_feasibility(conn, record)
+                    now = _now()
+                    conn.execute(
+                        "INSERT INTO withdraw_requests (record_id, status, "
+                        "reason, created_at, updated_at) "
+                        "VALUES (?, 'waiting', ?, ?, ?)",
+                        (record_id, reason or "", now, now),
+                    )
+                    if reason is None:
+                        self._attempt_restore(conn, record_id)
+                        result["outcome"] = "restored"
+                        result["duplicate"] = False
+                        result["message"] = (
+                            f"{record['build_name']} 的完工已撤回并立即恢复："
+                            f"重新占用 {record['returned_slots']} 槽 / "
+                            f"{record['returned_licenses']} 许可证"
+                        )
+                    else:
+                        self._record(
+                            conn,
+                            "withdraw",
+                            f"{record['build_name']} 的完工撤回暂不能恢复，"
+                            f"已登记等待（记录 #{record_id}）：{reason}",
+                            True,
+                            find_completion_order(
+                                self._capacity(conn), self._builds(conn)
+                            ),
+                        )
+                        result["outcome"] = "waiting"
+                        result["duplicate"] = False
+                        result["reason"] = reason
+                        result["message"] = (
+                            f"暂时不能恢复，已登记等待（最多一笔，等待期间不占"
+                            f"资源）：{reason}"
+                        )
+        except PoolError as exc:
+            raise self._prefixed(label, exc) from exc
+        finally:
+            # Covers the idempotent early-return path as well: a repeat
+            # submission also re-checks whether the wait can now proceed.
+            self.pump_restores()
+        return self.snapshot(), result
+
+    def process_waiting(self) -> Optional[dict]:
+        """Re-check the single pending request; restore it when feasible.
+
+        Safe to call from any worker/thread: all writes are serialised by
+        ``BEGIN IMMEDIATE`` and the restore is re-validated inside the lock.
+        """
+        with self._transaction() as conn:
+            request = self._waiting_row(conn)
+            if request is None:
+                return None
+            record_id = request["record_id"]
+            applied = self._attempt_restore(conn, record_id)
+            if not applied:
+                row = conn.execute(
+                    "SELECT reason FROM withdraw_requests WHERE id = ?",
+                    (request["id"],),
+                ).fetchone()
+                return {
+                    "record_id": record_id,
+                    "restored": False,
+                    "reason": row["reason"] if row else request["reason"],
+                }
+            record = self._record_row(conn, record_id)
+            return {
+                "record_id": record_id,
+                "restored": True,
+                "build_name": record["build_name"] if record else None,
+            }
+
+    def pump_restores(self) -> None:
+        """Best-effort immediate re-check after a mutation commits."""
+        try:
+            self.process_waiting()
+        except sqlite3.Error:
+            # The background tick will retry; a failed pump must not mask
+            # the user's already-committed action.
+            pass
+
+    def start_background_worker(self, interval: float = 1.0) -> threading.Thread:
+        """Keep processing the pending request across page closes/restarts.
+
+        The wait itself lives in SQLite; this thread only re-validates the
+        condition so the restore happens even with no browser connected and
+        survives a service restart because the new process starts its own
+        worker over the same database file.
+        """
+        store = self
+
+        def loop() -> None:
+            while True:
+                time.sleep(interval)
+                try:
+                    store.process_waiting()
+                except sqlite3.Error:
+                    continue
+                except Exception:
+                    continue
+
+        thread = threading.Thread(
+            target=loop, name="pool-restore-worker", daemon=True
+        )
+        thread.start()
+        return thread
 
     # ---------------------------------------------------------------- demo
 
@@ -493,9 +897,15 @@ class Store:
     def _write_sample(self, conn: sqlite3.Connection) -> None:
         conn.execute("DELETE FROM builds")
         conn.execute("DELETE FROM events")
+        # Reload cancels any pending wait and invalidates every old finish
+        # record, so an old record id can never restore a same-numbered new
+        # build.
+        conn.execute("DELETE FROM withdraw_requests")
+        conn.execute("DELETE FROM finish_records")
         # Restart build ids at 1 so the demo page is reproducible.
         conn.execute(
-            "DELETE FROM sqlite_sequence WHERE name IN ('builds', 'events')"
+            "DELETE FROM sqlite_sequence WHERE name IN "
+            "('builds', 'events', 'finish_records', 'withdraw_requests')"
         )
         conn.execute(
             "UPDATE pool SET slots = ?, licenses = ? WHERE id = 1",

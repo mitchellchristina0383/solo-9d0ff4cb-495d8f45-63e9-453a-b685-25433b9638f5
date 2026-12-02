@@ -37,6 +37,7 @@
       <div class="tabs" role="tablist">
         <button class="tab active" role="tab" data-tab="start" aria-selected="true">① 启动构建 &amp; 缩容</button>
         <button class="tab" role="tab" data-tab="acquire" aria-selected="false">② 分次领用 &amp; 完工</button>
+        <button class="tab" role="tab" data-tab="withdraw" aria-selected="false">③ 完工撤回</button>
       </div>
 
       <div class="tabpane active" id="pane-start" role="tabpanel">
@@ -83,12 +84,36 @@
 
           <form id="finish-form" class="card">
             <h2>完工并全数归还</h2>
-            <p class="hint">完工的构建归还它持有的全部执行槽和许可证。</p>
+            <p class="hint">完工的构建归还它持有的全部执行槽和许可证；归还数量会生成一条可撤回的完工记录。</p>
             <label>构建
               <select name="build_id" id="finish-build" required></select>
             </label>
             <button type="submit" class="primary">完工并归还</button>
           </form>
+        </div>
+      </div>
+
+      <div class="tabpane" id="pane-withdraw" role="tabpanel">
+        <div class="card">
+          <h2>撤回误报的完工</h2>
+          <p class="hint">
+            值班员选择一笔<b>有记录的完工</b>，按当时归还的原数量把执行槽、仿真许可证和原构建一起恢复。
+            恢复后仍须满足原有安全规则，其他构建的占用照旧。暂时不能恢复就登记等待（最多一笔，等待期间不占资源），
+            条件持续满足时由服务端自动恢复，关掉网页或重启服务也会继续处理。
+          </p>
+          <div id="waiting-banner" class="waiting-banner" hidden></div>
+          <div class="table-wrap">
+            <table id="records-table">
+              <thead>
+                <tr>
+                  <th>完工记录</th><th>原构建</th><th>峰值 槽/许可</th>
+                  <th>完工归还 槽/许可</th><th>撤回状态</th><th></th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="hint" id="records-note"></p>
         </div>
       </div>
     </section>

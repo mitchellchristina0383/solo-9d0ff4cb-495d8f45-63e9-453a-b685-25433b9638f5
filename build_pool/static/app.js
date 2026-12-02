@@ -141,6 +141,94 @@ function renderOrder(state) {
   verdict.textContent = `安全：存在一条 ${state.order.length} 步的可行完成顺序，按此顺序每个构建都能领足峰值并归还全部资源。`;
 }
 
+function renderRecords(state) {
+  const tbody = $("#records-table tbody");
+  const note = $("#records-note");
+  const banner = $("#waiting-banner");
+  tbody.innerHTML = "";
+  const records = state.finish_records || [];
+
+  if (state.waiting) {
+    const w = state.waiting;
+    banner.hidden = false;
+    banner.className = "waiting-banner show";
+    banner.innerHTML =
+      `<b>等待恢复中（最多一笔，等待期间不占资源）</b><br/>` +
+      `完工记录 #${w.record_id} · ${escapeHtml(w.build_name)}：等待恢复 ` +
+      `${w.returned_slots} 槽 / ${w.returned_licenses} 许可证。<br/>` +
+      `原因：${escapeHtml(w.reason)}　` +
+      `<span class="meta">条件持续满足时服务端自动恢复，关闭网页或重启服务也会继续处理。</span>`;
+  } else {
+    banner.hidden = true;
+    banner.innerHTML = "";
+  }
+
+  if (!records.length) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = '<td colspan="6" style="color:var(--muted)">暂无完工记录；在“② 分次领用 &amp; 完工”里让构建完工后，这里会出现可撤回的记录。</td>';
+    tbody.appendChild(tr);
+    note.textContent = "";
+    return;
+  }
+  records.forEach((r) => {
+    const tr = document.createElement("tr");
+    let statusHtml;
+    let actionHtml = "";
+    if (r.status === "restored") {
+      statusHtml = '<span class="pill restored">已恢复</span>';
+    } else if (r.request_status === "waiting") {
+      statusHtml =
+        '<span class="pill waiting">等待恢复</span>' +
+        `<div class="cell-reason">${escapeHtml(r.waiting_reason || "")}</div>`;
+    } else {
+      statusHtml = '<span class="pill open">可撤回</span>';
+      actionHtml =
+        `<button type="button" class="primary small withdraw-btn" ` +
+        `data-record="${r.id}">撤回这笔完工</button>`;
+    }
+    tr.innerHTML =
+      `<td>#${r.id}</td>` +
+      `<td>#${r.build_id} ${escapeHtml(r.build_name)}</td>` +
+      `<td>${r.peak_slots} / ${r.peak_licenses}</td>` +
+      `<td>${r.returned_slots} / ${r.returned_licenses}</td>` +
+      `<td>${statusHtml}</td>` +
+      `<td>${actionHtml}</td>`;
+    tbody.appendChild(tr);
+  });
+  note.textContent =
+    "同一次完工重复提交只返回已有状态；构建再次完工将生成新的一笔记录。重载样例会取消等待并使旧记录失效。";
+
+  $$(".withdraw-btn").forEach((btn) => {
+    btn.addEventListener("click", () => submitWithdraw(Number(btn.dataset.record)));
+  });
+}
+
+async function submitWithdraw(recordId) {
+  setBusy(1);
+  try {
+    const { response, body } = await api(
+      `/api/finish-records/${recordId}/withdraw`,
+      { method: "POST", body: "{}" }
+    );
+    if (response.ok && body.ok) {
+      render(body.state);
+      const r = body.result || {};
+      if (r.outcome === "restored") {
+        toast(r.message || "完工已撤回，资源已恢复。", "ok");
+      } else {
+        toast(r.message || "已登记等待，条件满足时自动恢复。", "warn");
+      }
+    } else {
+      if (body.state) render(body.state);
+      toast(body.error || `请求失败（HTTP ${response.status}）`, "err");
+    }
+  } catch (err) {
+    toast("网络错误：" + err.message, "err");
+  } finally {
+    setBusy(-1);
+  }
+}
+
 function renderHistory(state) {
   const ul = $("#history-list");
   ul.innerHTML = "";
@@ -168,6 +256,7 @@ function render(state) {
   badge.textContent = state.safe ? "✓ 状态安全" : "✘ 无可行完成顺序";
   renderBuilds(state);
   renderOrder(state);
+  renderRecords(state);
   renderHistory(state);
 
   const shrinkForm = $("#shrink-form");

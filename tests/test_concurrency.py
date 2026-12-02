@@ -79,6 +79,73 @@ def test_random_sequences_never_break_safety(tmp_path):
         check_invariants(store)
 
 
+def test_random_sequences_with_withdrawals_never_break_safety(tmp_path):
+    """Withdraw/restore/wait paths must preserve every pool invariant."""
+    rng = random.Random(20261202)
+    store = Store(tmp_path / "fuzz-withdraw.sqlite3")
+    store.seed_sample()
+    for _ in range(500):
+        state = store.snapshot()
+        running = [b for b in state["builds"] if b["status"] == "running"]
+        records = state["finish_records"]
+        op = rng.choice(
+            [
+                "start", "acquire", "shrink", "finish", "finish",
+                "withdraw", "withdraw", "process", "reset",
+            ]
+        )
+        try:
+            if op == "start":
+                store.start_build(
+                    f"b{rng.randint(0, 5)}", rng.randint(0, 6), rng.randint(0, 5)
+                )
+            elif op == "acquire" and running:
+                b = rng.choice(running)
+                store.acquire(
+                    b["id"],
+                    rng.randint(0, max(1, b["need_slots"])),
+                    rng.randint(0, max(1, b["need_licenses"])),
+                )
+            elif op == "shrink":
+                store.shrink(rng.randint(0, 10), rng.randint(0, 8))
+            elif op == "finish" and running:
+                store.finish(rng.choice(running)["id"])
+            elif op == "withdraw" and records:
+                rec = rng.choice(records)
+                store.withdraw_finish(rec["id"])
+            elif op == "process":
+                store.process_waiting()
+            elif op == "reset":
+                store.seed_sample()
+        except PoolError:
+            pass
+        check_invariants(store)
+        # At most one waiting request, and it never holds resources.
+        snap = store.snapshot()
+        waiting = [r for r in snap["finish_records"] if r["request_status"] == "waiting"]
+        assert len(waiting) <= 1
+        if waiting:
+            assert snap["waiting"] is not None
+            target = next(
+                b for b in snap["builds"] if b["id"] == waiting[0]["build_id"]
+            )
+            assert target["status"] == "finished"
+            assert (target["alloc_slots"], target["alloc_licenses"]) == (0, 0)
+        # A restored record is paired with a build that, at restore time,
+        # came back holding at least the original amounts and within peak.
+        # It may legitimately be finished again afterwards (a new record).
+        for rec in snap["finish_records"]:
+            if rec["status"] == "restored":
+                b = next(x for x in snap["builds"] if x["id"] == rec["build_id"])
+                if b["status"] == "running":
+                    assert b["alloc_slots"] >= rec["returned_slots"]
+                    assert b["alloc_licenses"] >= rec["returned_licenses"]
+                    assert b["alloc_slots"] <= b["peak_slots"]
+                    assert b["alloc_licenses"] <= b["peak_licenses"]
+                else:
+                    assert (b["alloc_slots"], b["alloc_licenses"]) == (0, 0)
+
+
 def test_capacity_shrink_then_finish_releases(tmp_path):
     store = Store(tmp_path / "tight.sqlite3")
     store.seed_sample()

@@ -49,6 +49,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         with app.app_context():
             store.seed_if_empty()
 
+    # The pending wait is persisted in SQLite; this in-process worker makes
+    # the restore happen even when no browser tab is open.  Restarting the
+    # service starts a fresh worker that resumes processing the same row.
+    if not config.get("DISABLE_BACKGROUND_WORKER"):
+        store.start_background_worker(
+            interval=float(config.get("RESTORE_INTERVAL", 1.0))
+        )
+
     def ok(snapshot: dict, status: int = 200):
         return jsonify({"ok": True, "state": snapshot}), status
 
@@ -100,6 +108,19 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             return ok(store.finish(build_id))
         except PoolError as exc:
             return fail(exc)
+
+    @app.post("/api/finish-records/<int:record_id>/withdraw")
+    def withdraw(record_id: int):
+        try:
+            snapshot, result = store.withdraw_finish(record_id)
+            return jsonify({"ok": True, "result": result, "state": snapshot})
+        except PoolError as exc:
+            return fail(exc)
+
+    @app.post("/api/withdraw/process")
+    def process_withdraw():
+        """Manually re-check the pending wait (also re-checked automatically)."""
+        return jsonify({"ok": True, "result": store.process_waiting()})
 
     @app.post("/api/shrink")
     def shrink():
